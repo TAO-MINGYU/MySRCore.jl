@@ -24,9 +24,9 @@ MySRCore is the search core behind [MySR](https://github.com/TAO-MINGYU/MySR), a
 
 The package keeps a low-level interface available for direct research use while giving MySR a stable backend boundary. Python users normally encounter MySRCore through MySR, while direct callers can use the core API itself.
 
-> [MySRCore 0.3.1](https://github.com/TAO-MINGYU/MySRCore.jl/releases/tag/v0.3.1)
+> [MySRCore 0.3.2](https://github.com/TAO-MINGYU/MySRCore.jl/releases/tag/v0.3.2)
 > expands GPSR initialization for nested, rational, and compositional expressions.
-> [MySR 0.3.1](https://github.com/TAO-MINGYU/MySR/releases/tag/0.3.1) pins this
+> [MySR 0.3.2](https://github.com/TAO-MINGYU/MySR/releases/tag/0.3.2) pins this
 > exact backend commit through JuliaPkg.
 
 | Choose MySRCore when you want | Choose MySR when you want |
@@ -47,7 +47,7 @@ Install the pinned release directly from GitHub:
 
 ```julia
 using Pkg
-Pkg.add(url="https://github.com/TAO-MINGYU/MySRCore.jl", rev="v0.3.1")
+Pkg.add(url="https://github.com/TAO-MINGYU/MySRCore.jl", rev="v0.3.2")
 using MySRCore
 ```
 

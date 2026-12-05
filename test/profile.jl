@@ -9,7 +9,7 @@
         feature_affinity=feature))
     operator_only = SR.profiled_options(base, SR.IslandProfile(name=:another,
         operator_affinity=matrices))
-    both = SR.profiled_options(base, SR.IslandProfile(name="我的组",
+    both = SR.profiled_options(base, SR.IslandProfile(name="\u6211\u7684\u7ec4",
         operator_affinity=matrices, feature_affinity=feature))
     @test feature_only.mutation_affinity == :none
     @test feature_only.operator_affinity == base.operator_affinity
@@ -36,7 +36,7 @@
         SR.IslandProfile(name=:bad,operator_affinity=[ones(2,2)]))
     @test_throws ArgumentError SR.profiled_options(base,
         SR.IslandProfile(name=:bad,operator_affinity=[ones(3,3),zeros(3,3)]))
-    equal_copy = SR.IslandProfile(name="我的组",operator_affinity=deepcopy(matrices),feature_affinity=copy(feature))
+    equal_copy = SR.IslandProfile(name="\u6211\u7684\u7ec4",operator_affinity=deepcopy(matrices),feature_affinity=copy(feature))
     @test both.profile == equal_copy
     @test isequal(both.profile,equal_copy)
     @test SR.PopulationProfileGroup(both.profile,0.5) == SR.PopulationProfileGroup(equal_copy,0.5)

@@ -2,7 +2,7 @@
 name = "MySRCore"
 uuid = "65629769-74ff-4293-a07c-ae7483a03f6e"
 authors = ["Mingyu Tao"]
-version = "0.3.1"
+version = "0.3.2"
 
 [deps]
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"

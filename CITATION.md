@@ -9,7 +9,7 @@ When citing MySRCore itself, identify the software version and repository:
     title = {MySRCore: search core for MySR},
     author = {Tao, Mingyu},
     year = {2026},
-    version = {0.3.1},
+    version = {0.3.2},
     url = {https://github.com/TAO-MINGYU/MySRCore.jl},
 }
 ```
