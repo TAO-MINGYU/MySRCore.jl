@@ -1,0 +1,1140 @@
+# Modified from SymbolicRegression.jl 2.0.0-beta.8 for MySRCore.
+module MLJInterfaceModule
+
+using Optim: Optim
+using LineSearches: LineSearches
+using Logging: AbstractLogger
+using MLJModelInterface: MLJModelInterface as MMI
+using ADTypes: AbstractADType
+using DynamicExpressions:
+    eval_tree_array,
+    string_tree,
+    AbstractExpressionNode,
+    AbstractExpression,
+    AbstractOperatorEnum,
+    Node,
+    Expression,
+    default_node_type,
+    get_tree
+using DynamicQuantities:
+    QuantityArray,
+    UnionAbstractQuantity,
+    AbstractDimensions,
+    SymbolicDimensions,
+    Quantity,
+    DEFAULT_DIM_BASE_TYPE,
+    ustrip,
+    dimension
+using LossFunctions: SupervisedLoss
+using ..InterfaceDynamicQuantitiesModule: get_dimensions_type
+using ..CoreModule:
+    AbstractOptions,
+    Options,
+    Dataset,
+    MutationWeights,
+    LOSS_TYPE,
+    ComplexityMapping,
+    AbstractExpressionSpec,
+    check_warm_start_compatibility
+using ..CoreModule.OptionsModule: DEFAULT_OPTIONS, OPTION_DESCRIPTIONS
+using ..PopMemberModule: default_popmember_type
+using ..ComplexityModule: compute_complexity
+using ..HallOfFameModule: HallOfFame, format_hall_of_fame
+using ..UtilsModule: subscriptify, @ignore
+using ..LoggingModule: AbstractSRLogger
+using ..TemplateExpressionModule: TemplateExpression
+
+import ..equation_search
+
+abstract type AbstractSymbolicRegressor <: MMI.Deterministic end
+
+abstract type AbstractSingletargetSRRegressor <: AbstractSymbolicRegressor end
+abstract type AbstractMultitargetSRRegressor <: AbstractSymbolicRegressor end
+
+# For static analysis tools:
+@ignore mutable struct SRRegressor <: AbstractSingletargetSRRegressor
+    selection_method::Function
+end
+@ignore mutable struct MultitargetSRRegressor <: AbstractMultitargetSRRegressor
+    selection_method::Function
+end
+
+# TODO: To reduce code re-use, we could forward these defaults from
+#       `equation_search`, similar to what we do for `Options`.
+
+"""Generate an `SRRegressor` struct containing all the fields in `Options`."""
+function modelexpr(
+    model_name::Symbol,
+    parent_type::Symbol=:AbstractSymbolicRegressor;
+    default_niterations=100,
+)
+    #! format: off
+    struct_def =
+        :(Base.@kwdef mutable struct $(model_name){D<:AbstractDimensions,L} <: $parent_type
+            niterations::Int = $(default_niterations)
+            parallelism::Symbol = :multithreading
+            numprocs::Union{Int,Nothing} = nothing
+            procs::Union{Vector{Int},Nothing} = nothing
+            addprocs_function::Union{Function,Nothing} = nothing
+            heap_size_hint_in_bytes::Union{Integer,Nothing} = nothing
+            worker_timeout::Union{Real,Nothing} = nothing
+            worker_imports::Union{Vector{Symbol},Nothing} = nothing
+            logger::Union{AbstractSRLogger,Nothing} = nothing
+            runtests::Bool = true
+            run_id::Union{String,Nothing} = nothing
+            loss_type::Type{L} = Nothing
+            guesses::Union{AbstractVector,AbstractVector{<:AbstractVector},Nothing} = nothing
+            selection_method::Function = choose_best
+            dimensions_type::Type{D} = SymbolicDimensions{DEFAULT_DIM_BASE_TYPE}
+        end)
+    #! format: on
+    # TODO: store `procs` from initial run if parallelism is `:multiprocessing`
+    fields = last(last(struct_def.args).args).args
+
+    # Add everything from `Options` constructor directly to struct:
+    for (i, option) in enumerate(DEFAULT_OPTIONS)
+        insert!(fields, i, Expr(:(=), option.args...))
+    end
+
+    # We also need to create the `get_options` function, based on this:
+    constructor = :(Options(;))
+    constructor_fields = last(constructor.args).args
+    for option in DEFAULT_OPTIONS
+        symb = getsymb(first(option.args))
+        push!(constructor_fields, Expr(:kw, symb, Expr(:(.), :m, Core.QuoteNode(symb))))
+    end
+
+    return quote
+        $struct_def
+        function get_options(m::$(model_name))
+            return $constructor
+        end
+    end
+end
+function getsymb(ex::Symbol)
+    return ex
+end
+function getsymb(ex::Expr)
+    for arg in ex.args
+        isa(arg, Symbol) && return arg
+        s = getsymb(arg)
+        isa(s, Symbol) && return s
+    end
+    return nothing
+end
+
+"""Get an equivalent `Options()` object for a particular regressor."""
+function get_options(::AbstractSymbolicRegressor) end
+
+#! format: off
+eval(modelexpr(:SRRegressor, :AbstractSingletargetSRRegressor))
+eval(modelexpr(:MultitargetSRRegressor, :AbstractMultitargetSRRegressor))
+
+# These are exactly the same but have fewer iterations
+eval(modelexpr(:SRTestRegressor, :AbstractSingletargetSRRegressor; default_niterations=1))
+eval(modelexpr(:MultitargetSRTestRegressor, :AbstractMultitargetSRRegressor; default_niterations=1))
+#! format: on
+
+"""
+    SRFitResultTypes
+
+A struct referencing types in the `SRFitResult` struct,
+to be used in type inference during MLJ.update to speed up iterative fits.
+"""
+Base.@kwdef struct SRFitResultTypes{
+    _T,_X_t,_y_t,_w_t,_state,_X_dimensions,_y_dimensions,_X_dimensions_clean,_y_dimensions_clean
+}
+    T::Type{_T} = Any
+    X_t::Type{_X_t} = Any
+    y_t::Type{_y_t} = Any
+    w_t::Type{_w_t} = Any
+    state::Type{_state} = Any
+    X_dimensions::Type{_X_dimensions} = Any
+    y_dimensions::Type{_y_dimensions} = Any
+    X_dimensions_clean::Type{_X_dimensions_clean} = Any
+    y_dimensions_clean::Type{_y_dimensions_clean} = Any
+end
+
+"""
+    SRFitResult
+
+A struct containing the result of a fit of an `SRRegressor` or `MultitargetSRRegressor`.
+"""
+Base.@kwdef struct SRFitResult{
+    M<:AbstractSymbolicRegressor,
+    S,
+    O<:AbstractOptions,
+    XD<:Union{Vector{<:AbstractDimensions},Nothing},
+    YD<:Union{AbstractDimensions,Vector{<:AbstractDimensions},Nothing},
+    TYPES<:SRFitResultTypes,
+}
+    model::M
+    state::S
+    niterations::Int
+    num_targets::Int
+    options::O
+    variable_names::Vector{String}
+    y_variable_names::Union{Vector{String},Nothing}
+    y_is_table::Bool
+    X_dimensions::XD
+    y_dimensions::YD
+    types::TYPES
+end
+
+# Cleaning already taken care of by `Options` and `equation_search`
+function full_report(
+    m::AbstractSymbolicRegressor,
+    fitresult::SRFitResult;
+    v_with_strings::Val{with_strings}=Val(true),
+) where {with_strings}
+    _, hof = fitresult.state
+    # TODO: Adjust baseline loss
+    formatted = format_hall_of_fame(hof, fitresult.options)
+    equation_strings = if with_strings
+        get_equation_strings_for(
+            m, formatted.trees, fitresult.options, fitresult.variable_names
+        )
+    else
+        nothing
+    end
+    best_idx = dispatch_selection_for(
+        m,
+        formatted.trees,
+        formatted.losses,
+        formatted.scores,
+        formatted.complexities,
+        fitresult.options,
+    )
+    return (;
+        best_idx=best_idx,
+        equations=formatted.trees,
+        equation_strings=equation_strings,
+        losses=formatted.losses,
+        complexities=formatted.complexities,
+        scores=formatted.scores,
+    )
+end
+
+MMI.clean!(::AbstractSymbolicRegressor) = ""
+
+# TODO: Enable `verbosity` being passed to `equation_search`
+function MMI.fit(m::AbstractSymbolicRegressor, verbosity, X, y, w=nothing)
+    return MMI.update(m, verbosity, nothing, nothing, X, y, w)
+end
+function MMI.update(
+    m::AbstractSymbolicRegressor,
+    verbosity,
+    old_fitresult::Union{SRFitResult,Nothing},
+    old_cache,
+    X,
+    y,
+    w=nothing,
+)
+    options = get_options(m)
+    if !isnothing(old_fitresult)
+        check_warm_start_compatibility(old_fitresult.options, options)
+    end
+    return _update(m, verbosity, old_fitresult, old_cache, X, y, w, options)
+end
+function _update(
+    m, verbosity, old_fitresult::Union{SRFitResult,Nothing}, old_cache, X, y, w, options
+)
+    # To speed up iterative fits, we cache the types:
+    types = if isnothing(old_fitresult)
+        SRFitResultTypes()
+    else
+        old_fitresult.types
+    end
+    X_t::types.X_t, variable_names, display_variable_names, X_dimensions::types.X_dimensions = get_matrix_and_info(
+        X, m.dimensions_type
+    )
+    y_t::types.y_t, y_variable_names, y_dimensions::types.y_dimensions = format_input_for(
+        m, y, m.dimensions_type
+    )
+    X_dimensions_clean::types.X_dimensions_clean = clean_dimensions(X_dimensions)
+    y_dimensions_clean::types.y_dimensions_clean = clean_dimensions(y_dimensions)
+    w_t::types.w_t = if w !== nothing && isa(m, AbstractMultitargetSRRegressor)
+        @assert(isa(w, AbstractVector) && ndims(w) == 1, "Unexpected input for `w`.")
+        repeat(w', size(y_t, 1))
+    else
+        w
+    end
+    niterations =
+        m.niterations - (old_fitresult === nothing ? 0 : old_fitresult.niterations)
+    @assert niterations >= 0
+    search_state::types.state = equation_search(
+        X_t,
+        y_t;
+        niterations=niterations,
+        weights=w_t,
+        variable_names=variable_names,
+        display_variable_names=display_variable_names,
+        options=options,
+        parallelism=m.parallelism,
+        numprocs=m.numprocs,
+        procs=m.procs,
+        addprocs_function=m.addprocs_function,
+        heap_size_hint_in_bytes=m.heap_size_hint_in_bytes,
+        worker_timeout=m.worker_timeout,
+        worker_imports=m.worker_imports,
+        runtests=m.runtests,
+        saved_state=(old_fitresult === nothing ? nothing : old_fitresult.state),
+        return_state=true,
+        run_id=m.run_id,
+        loss_type=m.loss_type,
+        X_dimensions=X_dimensions_clean,
+        y_dimensions=y_dimensions_clean,
+        verbosity=verbosity,
+        logger=m.logger,
+        guesses=m.guesses,
+        # Help out with inference:
+        v_dim_out=isa(m, AbstractSingletargetSRRegressor) ? Val(1) : Val(2),
+    )
+    fitresult = SRFitResult(;
+        model=m,
+        state=search_state,
+        niterations=niterations +
+                    (old_fitresult === nothing ? 0 : old_fitresult.niterations),
+        num_targets=isa(m, AbstractSingletargetSRRegressor) ? 1 : size(y_t, 1),
+        options=options,
+        variable_names=variable_names,
+        y_variable_names=y_variable_names,
+        y_is_table=_istable(y),
+        X_dimensions=X_dimensions_clean,
+        y_dimensions=y_dimensions_clean,
+        types=SRFitResultTypes(;
+            T=hof_eltype(search_state[2]),
+            X_t=typeof(X_t),
+            y_t=typeof(y_t),
+            w_t=typeof(w_t),
+            state=typeof(search_state),
+            X_dimensions=typeof(X_dimensions),
+            y_dimensions=typeof(y_dimensions),
+            X_dimensions_clean=typeof(X_dimensions_clean),
+            y_dimensions_clean=typeof(y_dimensions_clean),
+        ),
+    )::(old_fitresult === nothing ? SRFitResult : typeof(old_fitresult))
+    return (fitresult, nothing, full_report(m, fitresult))
+end
+hof_eltype(::Type{H}) where {T,H<:HallOfFame{T}} = T
+hof_eltype(::Type{V}) where {V<:Vector} = hof_eltype(eltype(V))
+hof_eltype(h) = hof_eltype(typeof(h))
+
+function clean_dimensions(dimensions)
+    !isa(dimensions, AbstractDimensions) && error("Unexpected dimensions.")
+    iszero(dimensions) && return nothing
+    return dimensions
+end
+function clean_dimensions(dimensions::Vector)
+    !all(Base.Fix2(isa, AbstractDimensions), dimensions) && error("Unexpected dimensions.")
+    all(iszero, dimensions) && return nothing
+    return dimensions
+end
+
+# Native replacements for MMI's data utilities, which are stubs unless
+# MLJBase is loaded. Arrays and NamedTuple tables are handled here so the
+# interface works without MLJBase; other table types fall through to MMI.
+# Hooks extended by SymbolicRegressionTablesExt. Any third-party table type
+# (DataFrames, StructArrays, ...) comes from a package that itself depends
+# on Tables.jl, so the extension is guaranteed active whenever such an
+# object can exist.
+function _tables_istable end
+function _tables_colnames end
+function _tables_columns end
+function _tables_matrix end
+function _tables_table end
+
+is_extension_loaded(::Val) = false
+_has_tables_ext() = is_extension_loaded(Val(:Tables))
+
+function _istable(X::AbstractArray)
+    # Exotic array types (e.g. StructArrays) can still be Tables.jl tables.
+    _has_tables_ext() && return _tables_istable(X)
+    return false
+end
+_istable(::AbstractVector{<:NamedTuple}) = true  # row table
+_istable(X::NamedTuple) = all(Base.Fix2(isa, AbstractVector), values(X))
+function _istable(X)
+    _has_tables_ext() && return _tables_istable(X)
+    return MMI.istable(X)
+end
+
+_colnames(X::NamedTuple) = collect(keys(X))
+_colnames(X::AbstractVector{<:NamedTuple}) = collect(keys(first(X)))
+function _colnames(X)
+    _has_tables_ext() && return _tables_colnames(X)
+    return collect(MMI.schema(X).names)
+end
+
+# Materialize a table's columns once, so sources that can only be
+# traversed a single time survive the separate `_matrix`/`_colnames` calls.
+function _columns(X)
+    (X isa NamedTuple || X isa AbstractVector{<:NamedTuple}) && return X
+    _has_tables_ext() && return _tables_columns(X)
+    return X
+end
+
+function _matrix(X; transpose::Bool=false)
+    if X isa AbstractVector{<:NamedTuple}
+        # Fetch by name: rows may order their fields differently.
+        names = keys(first(X))
+        Xm_t = stack(row -> collect(map(Base.Fix1(getproperty, row), names)), X)  # features x rows
+        return transpose ? Xm_t : permutedims(Xm_t)
+    end
+    Xm = if X isa NamedTuple && _istable(X)
+        reduce(hcat, collect(values(X)))
+    elseif X isa AbstractVecOrMat && !_istable(X)
+        X
+    elseif _has_tables_ext()
+        return _tables_matrix(X; transpose)
+    else
+        return MMI.matrix(X; transpose)
+    end
+    return transpose ? permutedims(Xm) : Xm
+end
+
+function _table(out_matrix::AbstractMatrix; names, prototype)
+    syms = Tuple(Symbol.(names))
+    if prototype isa NamedTuple
+        return NamedTuple{syms}(Tuple(collect(col) for col in eachcol(out_matrix)))
+    elseif _has_tables_ext()
+        # Mirrors MLJBase's `table` exactly (MatrixTable when `prototype` is
+        # `nothing`, else the prototype's materializer).
+        return _tables_table(out_matrix; names, prototype)
+    elseif prototype === nothing
+        return NamedTuple{syms}(Tuple(collect(col) for col in eachcol(out_matrix)))
+    elseif prototype isa AbstractVector{<:NamedTuple}
+        return [NamedTuple{syms}(Tuple(row)) for row in eachrow(out_matrix)]
+    else
+        return MMI.table(out_matrix; names, prototype)
+    end
+end
+
+function get_matrix_and_info(X, ::Type{D}) where {D}
+    is_table = _istable(X)
+    X = is_table ? _columns(X) : X
+    Xm_t = _matrix(X; transpose=true)
+    colnames, display_colnames = if !is_table
+        (
+            ["x$(i)" for i in eachindex(axes(Xm_t, 1))],
+            ["x$(subscriptify(i))" for i in eachindex(axes(Xm_t, 1))],
+        )
+    else
+        names = [string(name) for name in _colnames(X)]
+        (names, copy(names))
+    end
+    D_promoted = get_dimensions_type(Xm_t, D)
+    Xm_t_strip, X_dimensions = unwrap_dimensions_single(Xm_t, D_promoted)
+    return Xm_t_strip, colnames, display_colnames, X_dimensions
+end
+
+function format_input_for(::AbstractSingletargetSRRegressor, y, ::Type{D}) where {D}
+    @assert(
+        !(_istable(y) || (length(size(y)) == 2 && size(y, 2) > 1)),
+        "For multi-output regression, please use `MultitargetSRRegressor`."
+    )
+    y_t = vec(y)
+    colnames = nothing
+    D_promoted = get_dimensions_type(y_t, D)
+    y_t_strip, y_dimensions = unwrap_dimensions_single(y_t, D_promoted)
+    return y_t_strip, colnames, y_dimensions
+end
+function format_input_for(::AbstractMultitargetSRRegressor, y, ::Type{D}) where {D}
+    @assert(
+        _istable(y) || (length(size(y)) == 2 && size(y, 2) > 1),
+        "For single-output regression, please use `SRRegressor`."
+    )
+    out = get_matrix_and_info(y, D)
+    return out[1], out[2], out[4]
+end
+function validate_variable_names(variable_names, fitresult::SRFitResult)
+    @assert(
+        variable_names == fitresult.variable_names,
+        "Variable names do not match fitted regressor."
+    )
+    return nothing
+end
+function validate_dimensions(X_dimensions, old_X_dimensions)
+    @assert(
+        all(X_dimensions .== old_X_dimensions),
+        "Dimensions of new data do not match dimensions of fitted regressor."
+    )
+    return nothing
+end
+
+# TODO: Test whether this conversion poses any issues in data normalization...
+function dimension_with_fallback(q::UnionAbstractQuantity{T}, ::Type{D}) where {T,D}
+    return dimension(convert(Quantity{T,D}, q))::D
+end
+function dimension_with_fallback(_, ::Type{D}) where {D}
+    return D()
+end
+function prediction_warn()
+    @warn "Evaluation failed either due to NaNs detected or due to unfinished search. Using 0s for prediction."
+end
+
+@inline function wrap_dimensions(v, y_dimensions, i::Integer)
+    if y_dimensions === nothing
+        return v
+    else
+        return (yi -> Quantity(yi, y_dimensions[i])).(v)
+    end
+end
+@inline function wrap_dimensions(v, y_dimensions, ::Nothing)
+    if y_dimensions === nothing
+        return v
+    else
+        return (yi -> Quantity(yi, y_dimensions)).(v)
+    end
+end
+
+function prediction_fallback(
+    ::Type{T}, m::AbstractSingletargetSRRegressor, Xnew_t, fitresult::SRFitResult, _
+) where {T}
+    prediction_warn()
+    out = fill!(similar(Xnew_t, T, axes(Xnew_t, 2)), zero(T))
+    return wrap_dimensions(out, fitresult.y_dimensions, nothing)
+end
+function prediction_fallback(
+    ::Type{T}, ::AbstractMultitargetSRRegressor, Xnew_t, fitresult::SRFitResult, prototype
+) where {T}
+    prediction_warn()
+    out_cols = [
+        wrap_dimensions(
+            fill!(similar(Xnew_t, T, axes(Xnew_t, 2)), zero(T)), fitresult.y_dimensions, i
+        ) for i in 1:(fitresult.num_targets)
+    ]
+    out_matrix = reduce(hcat, out_cols)
+    if !fitresult.y_is_table
+        return out_matrix
+    else
+        return _table(out_matrix; names=fitresult.y_variable_names, prototype)
+    end
+end
+
+compat_ustrip(A::QuantityArray) = ustrip(A)
+compat_ustrip(A) = ustrip.(A)
+
+"""
+    unwrap_dimensions_single(::AbstractArray, ::Type{<:AbstractDimensions})
+
+Remove quantity scales from features in a matrix, and return, as a tuple,
+(1) the numeric matrix and (2) the dimensions for those features.
+"""
+function unwrap_dimensions_single(A::AbstractMatrix, ::Type{D}) where {D}
+    dims = D[dimension_with_fallback(first(row), D) for row in eachrow(A)]
+    @inbounds for (i, row) in enumerate(eachrow(A))
+        all(xi -> dimension_with_fallback(xi, D) == dims[i], row) ||
+            error("Inconsistent dimensions in feature $i of matrix.")
+    end
+    return stack(compat_ustrip, eachrow(A); dims=1)::AbstractMatrix, dims
+end
+function unwrap_dimensions_single(v::AbstractVector, ::Type{D}) where {D}
+    dims = dimension_with_fallback(first(v), D)
+    all(xi -> dimension_with_fallback(xi, D) == dims, v) ||
+        error("Inconsistent dimensions in vector.")
+    return compat_ustrip(v)::AbstractVector, dims
+end
+
+function MMI.fitted_params(m::AbstractSymbolicRegressor, fitresult::SRFitResult)
+    report = full_report(m, fitresult)
+    return (;
+        best_idx=report.best_idx,
+        equations=report.equations,
+        equation_strings=report.equation_strings,
+    )
+end
+
+function eval_tree_mlj(
+    tree::AbstractExpression,
+    X_t,
+    m::AbstractSymbolicRegressor,
+    ::Type{T},
+    fitresult,
+    i,
+    prototype,
+) where {T}
+    out, completed = eval_tree_array(tree, X_t, fitresult.options)
+    if completed
+        return wrap_dimensions(out, fitresult.y_dimensions, i)
+    else
+        return prediction_fallback(T, m, X_t, fitresult, prototype)
+    end
+end
+
+function MMI.predict(
+    m::M, fitresult, Xnew; idx=nothing
+) where {M<:AbstractSymbolicRegressor}
+    return _predict(m, fitresult, Xnew, idx)
+end
+function _predict(m::M, fitresult, Xnew, idx) where {M<:AbstractSymbolicRegressor}
+    if Xnew isa NamedTuple && (haskey(Xnew, :idx) || haskey(Xnew, :data))
+        @assert(
+            haskey(Xnew, :idx) && haskey(Xnew, :data) && length(keys(Xnew)) == 2,
+            "If specifying an equation index during prediction, you must use a named tuple with keys `idx` and `data`."
+        )
+        return _predict(m, fitresult, Xnew.data, Xnew.idx)
+    end
+
+    params = full_report(m, fitresult; v_with_strings=Val(false))
+    prototype = _istable(Xnew) ? Xnew : nothing
+    Xnew_t, variable_names, _, X_dimensions = get_matrix_and_info(Xnew, m.dimensions_type)
+    T = promote_type(eltype(Xnew_t), fitresult.types.T)
+
+    if isempty(params.equations) || any(isempty, params.equations)
+        @warn "Equations not found. Returning 0s for prediction."
+        return prediction_fallback(T, m, Xnew_t, fitresult, prototype)
+    end
+
+    X_dimensions_clean = clean_dimensions(X_dimensions)
+    validate_variable_names(variable_names, fitresult)
+    validate_dimensions(X_dimensions_clean, fitresult.X_dimensions)
+
+    _idx = something(idx, params.best_idx)
+
+    if M <: AbstractSingletargetSRRegressor
+        return eval_tree_mlj(
+            params.equations[_idx], Xnew_t, m, T, fitresult, nothing, prototype
+        )
+    elseif M <: AbstractMultitargetSRRegressor
+        outs = [
+            eval_tree_mlj(
+                params.equations[i][_idx[i]], Xnew_t, m, T, fitresult, i, prototype
+            ) for i in eachindex(_idx, params.equations)
+        ]
+        out_matrix = reduce(hcat, outs)
+        if !fitresult.y_is_table
+            return out_matrix
+        else
+            return _table(out_matrix; names=fitresult.y_variable_names, prototype)
+        end
+    end
+end
+
+"""
+    Machine
+
+Minimal MLJ-free machine for `AbstractSymbolicRegressor` models. Construct
+with [`machine`](@ref), then call [`fit!`](@ref), [`predict`](@ref), and
+[`report`](@ref). For pipelines, tuning, and general table support, use the
+MLJ interface instead (identical model structs; load MLJ or MLJBase).
+"""
+mutable struct Machine{M<:AbstractSymbolicRegressor,A<:Tuple}
+    const model::M
+    const args::A
+    fitresult::Union{SRFitResult,Nothing}
+    cache::Any
+    report::Any
+end
+
+"""
+    machine(model::AbstractSymbolicRegressor, X, y, w=nothing)
+
+Lightweight MLJ-free equivalent of MLJ's `machine`. Supports `AbstractMatrix`
+(rows are observations) and `NamedTuple`-of-vectors inputs without MLJBase
+loaded; other Tables.jl tables require importing MLJBase. Not exported: use
+`using SymbolicRegression: machine, fit!, predict, report`.
+"""
+function machine(model::AbstractSymbolicRegressor, X, y, w=nothing)
+    args = w === nothing ? (X, y) : (X, y, w)
+    return Machine(model, args, nothing, nothing, nothing)
+end
+
+"""
+    fit!(mach::Machine; verbosity=1, force=false)
+
+Run the search. On an already-fitted machine, warm-starts from the stored
+search state (like MLJ's `fit!` after increasing `niterations`). Pass
+`force=true` to discard the stored state and fit from scratch, which is
+required after changing options that are incompatible with warm starts.
+Returns `mach`.
+"""
+function fit!(mach::Machine; verbosity::Integer=1, force::Bool=false)
+    X, y = mach.args[1], mach.args[2]
+    w = length(mach.args) == 3 ? mach.args[3] : nothing
+    (fitresult, cache, rep) = if force || mach.fitresult === nothing
+        MMI.fit(mach.model, verbosity, X, y, w)
+    else
+        MMI.update(mach.model, verbosity, mach.fitresult, mach.cache, X, y, w)
+    end
+    mach.fitresult = fitresult
+    mach.cache = cache
+    mach.report = rep
+    return mach
+end
+
+"""
+    predict(mach::Machine, [Xnew])
+
+Predict with the best expression (per `model.selection_method`). With no
+`Xnew`, predicts on the training data.
+"""
+function predict(mach::Machine, Xnew)
+    _check_fitted(mach, "predict")
+    return MMI.predict(mach.model, mach.fitresult, Xnew)
+end
+predict(mach::Machine) = predict(mach, mach.args[1])
+
+"""
+    report(mach::Machine)
+
+The search report `NamedTuple` (`equations`, `equation_strings`, `losses`,
+`complexities`, `best_idx`, ...), identical to MLJ's `report(mach)`.
+"""
+function report(mach::Machine)
+    _check_fitted(mach, "report")
+    return mach.report
+end
+
+function _check_fitted(mach::Machine, f::String)
+    if mach.fitresult === nothing
+        throw(
+            ArgumentError(
+                "This machine has not been fitted. Call `fit!(mach)` before `$f`."
+            ),
+        )
+    end
+    return nothing
+end
+
+function get_equation_strings_for(
+    ::AbstractSingletargetSRRegressor, trees, options, variable_names
+)
+    return (t -> string_tree(t, options; variable_names=variable_names, pretty=false)).(
+        trees
+    )
+end
+function get_equation_strings_for(
+    ::AbstractMultitargetSRRegressor, trees, options, variable_names
+)
+    return [
+        (t -> string_tree(t, options; variable_names=variable_names, pretty=false)).(ts) for
+        ts in trees
+    ]
+end
+
+function choose_best(;
+    trees, losses::Vector{L}, scores, complexities, options=nothing
+) where {L<:LOSS_TYPE}
+    # Same as in PySR:
+    # https://github.com/MilesCranmer/PySR/blob/e74b8ad46b163c799908b3aa4d851cf8457c79ef/pysr/sr.py#L2318-L2332
+    # threshold = 1.5 * minimum_loss
+    # Then, we get max score of those below the threshold.
+    if !isnothing(options) && options.loss_scale == :linear
+        return argmin(losses)
+    end
+
+    threshold = 1.5 * minimum(losses)
+    return argmax([
+        (losses[i] <= threshold) ? scores[i] : typemin(L) for i in eachindex(losses)
+    ])
+end
+
+function dispatch_selection_for(
+    m::AbstractSingletargetSRRegressor, trees, losses, scores, complexities, options
+)::Int
+    length(trees) == 0 && return 0
+    return m.selection_method(; trees, losses, scores, complexities, options)
+end
+function dispatch_selection_for(
+    m::AbstractMultitargetSRRegressor, trees, losses, scores, complexities, options
+)
+    any(t -> length(t) == 0, trees) && return fill(0, length(trees))
+    return [
+        m.selection_method(;
+            trees=trees[i],
+            losses=losses[i],
+            scores=scores[i],
+            complexities=complexities[i],
+            options,
+        ) for i in eachindex(trees)
+    ]
+end
+
+MMI.metadata_pkg(
+    AbstractSymbolicRegressor;
+    name="SymbolicRegression",
+    uuid="8254be44-1295-4e6a-a16d-46603ac705cb",
+    url="https://github.com/MilesCranmer/SymbolicRegression.jl",
+    julia=true,
+    license="Apache-2.0",
+    is_wrapper=false,
+)
+
+const input_scitype = Union{
+    MMI.Table(MMI.Continuous),
+    AbstractMatrix{<:MMI.Continuous},
+    MMI.Table(MMI.Continuous, MMI.Count),
+}
+
+# TODO: Allow for Count data, and coerce it into Continuous as needed.
+for model in [:SRRegressor, :SRTestRegressor]
+    @eval begin
+        MMI.metadata_model(
+            $model;
+            input_scitype,
+            target_scitype=AbstractVector{<:MMI.Continuous},
+            supports_weights=true,
+            reports_feature_importances=false,
+            load_path=($("SymbolicRegression.MLJInterfaceModule." * string(model))),
+            human_name="Symbolic Regression via Evolutionary Search",
+        )
+    end
+end
+for model in [:MultitargetSRRegressor, :MultitargetSRTestRegressor]
+    @eval begin
+        MMI.metadata_model(
+            $model;
+            input_scitype,
+            target_scitype=Union{
+                MMI.Table(MMI.Continuous),AbstractMatrix{<:MMI.Continuous}
+            },
+            supports_weights=true,
+            reports_feature_importances=false,
+            load_path=($("SymbolicRegression.MLJInterfaceModule." * string(model))),
+            human_name="Multi-Target Symbolic Regression via Evolutionary Search",
+        )
+    end
+end
+
+function tag_with_docstring(model_name::Symbol, description::String, bottom_matter::String)
+    docstring = """$(MMI.doc_header(eval(model_name)))
+
+    $(description)
+
+    # Hyper-parameters
+    """
+
+    # TODO: These ones are copied (or written) manually:
+    append_arguments = """- `niterations::Int=10`: The number of iterations to perform the search.
+        More iterations will improve the results.
+    - `parallelism=:multithreading`: What parallelism mode to use.
+        The options are `:multithreading`, `:multiprocessing`, and `:serial`.
+        By default, multithreading will be used. Multithreading uses less memory,
+        but multiprocessing can handle multi-node compute. If using `:multithreading`
+        mode, the number of threads available to julia are used. If using
+        `:multiprocessing`, `numprocs` processes will be created dynamically if
+        `procs` is unset. If you have already allocated processes, pass them
+        to the `procs` argument and they will be used.
+        You may also pass a string instead of a symbol, like `"multithreading"`.
+    - `numprocs::Union{Int, Nothing}=nothing`:  The number of processes to use,
+        if you want `equation_search` to set this up automatically. By default
+        this will be `4`, but can be any number (you should pick a number <=
+        the number of cores available).
+    - `procs::Union{Vector{Int}, Nothing}=nothing`: If you have set up
+        a distributed run manually with `procs = addprocs()` and `@everywhere`,
+        pass the `procs` to this keyword argument.
+    - `addprocs_function::Union{Function, Nothing}=nothing`: If using multiprocessing
+        (`parallelism=:multithreading`), and are not passing `procs` manually,
+        then they will be allocated dynamically using `addprocs`. However,
+        you may also pass a custom function to use instead of `addprocs`.
+        This function should take a single positional argument,
+        which is the number of processes to use, as well as the `lazy` keyword argument.
+        For example, if set up on a slurm cluster, you could pass
+        `addprocs_function = addprocs_slurm`, which will set up slurm processes.
+    - `heap_size_hint_in_bytes::Union{Int,Nothing}=nothing`: On Julia 1.9+, you may set the `--heap-size-hint`
+        flag on Julia processes, recommending garbage collection once a process
+        is close to the recommended size. This is important for long-running distributed
+        jobs where each process has an independent memory, and can help avoid
+        out-of-memory errors. By default, this is set to `Sys.free_memory() / numprocs`.
+    - `worker_imports::Union{Vector{Symbol},Nothing}=nothing`: If you want to import
+        additional modules on each worker, pass them here as a vector of symbols.
+        By default some of the extensions will automatically be loaded when needed.
+    - `runtests::Bool=true`: Whether to run (quick) tests before starting the
+        search, to see if there will be any problems during the equation search
+        related to the host environment.
+    - `run_id::Union{String,Nothing}=nothing`: A unique identifier for the run.
+        This will be used to store outputs from the run in the `outputs` directory.
+        If not specified, a unique ID will be generated.
+    - `loss_type::Type=Nothing`: If you would like to use a different type
+        for the loss than for the data you passed, specify the type here.
+        Note that if you pass complex data `::Complex{L}`, then the loss
+        type will automatically be set to `L`.
+    - `selection_method::Function`: Function to selection expression from
+        the Pareto frontier for use in `predict`.
+        See `SymbolicRegression.MLJInterfaceModule.choose_best` for an example.
+        This function should return a single integer specifying
+        the index of the expression to use. By default, this maximizes
+        the score (a pound-for-pound rating) of expressions reaching the threshold
+        of 1.5x the minimum loss. To override this at prediction time, you can pass
+        a named tuple with keys `data` and `idx` to `predict`. See the Operations
+        section for details.
+    - `dimensions_type::AbstractDimensions`: The type of dimensions to use when storing
+        dimension metadata inferred from quantity-valued data. By default this is
+        `DynamicQuantities.SymbolicDimensions`.
+    """
+
+    bottom = """
+    # Operations
+
+    - `predict(mach, Xnew)`: Return predictions of the target given features `Xnew`, which
+        should have same scitype as `X` above. The expression used for prediction is defined
+        by the `selection_method` function, which can be seen by viewing `report(mach).best_idx`.
+    - `predict(mach, (data=Xnew, idx=i))`: Return predictions of the target given features
+        `Xnew`, which should have same scitype as `X` above. By passing a named tuple with keys
+        `data` and `idx`, you are able to specify the equation you wish to evaluate in `idx`.
+
+    $(bottom_matter)
+    """
+
+    # Remove common indentation:
+    docstring = replace(docstring, r"^    " => "")
+    extra_arguments = replace(append_arguments, r"^    " => "")
+    bottom = replace(bottom, r"^    " => "")
+
+    # Add parameter descriptions:
+    docstring = docstring * OPTION_DESCRIPTIONS
+    docstring = docstring * extra_arguments
+    docstring = docstring * bottom
+    return quote
+        @doc $docstring $model_name
+    end
+end
+
+#https://arxiv.org/abs/2305.01582
+eval(
+    tag_with_docstring(
+        :SRRegressor,
+        replace(
+            """
+    Single-target Symbolic Regression regressor (`SRRegressor`) searches
+    for symbolic expressions that predict a single target variable from
+    a set of input variables. All data is assumed to be `Continuous`.
+    The search is performed using an evolutionary algorithm.
+    This algorithm is described in the paper
+    https://arxiv.org/abs/2305.01582.
+
+    # Training data
+
+    In MLJ or MLJBase, bind an instance `model` to data with
+
+        mach = machine(model, X, y)
+
+    OR
+
+        mach = machine(model, X, y, w)
+
+    Here:
+
+    - `X` is any table of input features (eg, a `DataFrame`) whose columns are of scitype
+      `Continuous`; check column scitypes with `schema(X)`. Variable names in discovered
+      expressions will be taken from the column names of `X`, if available.
+      Quantity-valued columns (using `DynamicQuantities`) contribute dimension metadata
+      to the search; plain numeric columns remain dimensionless unless explicit
+      `X_dimensions` metadata is supplied to `equation_search`.
+
+    - `y` is the target, which can be any `AbstractVector` whose element scitype is
+        `Continuous`; check the scitype with `scitype(y)`. Quantity-valued targets
+        contribute dimension metadata in the same way.
+
+    - `w` is the observation weights which can either be `nothing` (default) or an
+      `AbstractVector` whose element scitype is `Count` or `Continuous`.
+
+    Train the machine using `fit!(mach)`, inspect the discovered expressions with
+    `report(mach)`, and predict on new data with `predict(mach, Xnew)`.
+    Note that unlike other regressors, symbolic regression stores a list of
+    trained models. The model chosen from this list is defined by the function
+    `selection_method` keyword argument, which by default balances accuracy
+    and complexity. You can override this at prediction time by passing a named
+    tuple with keys `data` and `idx`.
+
+    """,
+            r"^    " => "",
+        ),
+        replace(
+            """
+    # Fitted parameters
+
+    The fields of `fitted_params(mach)` are:
+
+    - `best_idx::Int`: The index of the best expression in the Pareto frontier,
+       as determined by the `selection_method` function. Override in `predict` by passing
+        a named tuple with keys `data` and `idx`.
+    - `equations::Vector{Node{T}}`: The expressions discovered by the search, represented
+      in a dominating Pareto frontier (i.e., the best expressions found for
+      each complexity). `T` is equal to the element type
+      of the passed data.
+    - `equation_strings::Vector{String}`: The expressions discovered by the search,
+      represented as strings for easy inspection.
+
+    # Report
+
+    The fields of `report(mach)` are:
+
+    - `best_idx::Int`: The index of the best expression in the Pareto frontier,
+       as determined by the `selection_method` function. Override in `predict` by passing
+       a named tuple with keys `data` and `idx`.
+    - `equations::Vector{Node{T}}`: The expressions discovered by the search, represented
+      in a dominating Pareto frontier (i.e., the best expressions found for
+      each complexity).
+    - `equation_strings::Vector{String}`: The expressions discovered by the search,
+      represented as strings for easy inspection.
+    - `complexities::Vector{Int}`: The complexity of each expression in the Pareto frontier.
+    - `losses::Vector{L}`: The loss of each expression in the Pareto frontier, according
+      to the loss function specified in the model. The type `L` is the loss type, which
+      is usually the same as the element type of data passed (i.e., `T`), but can differ
+      if complex data types are passed.
+    - `scores::Vector{L}`: A metric which considers both the complexity and loss of an expression,
+      equal to the change in the log-loss divided by the change in complexity, relative to
+      the previous expression along the Pareto frontier. A larger score aims to indicate
+      an expression is more likely to be the true expression generating the data, but
+      this is very problem-dependent and generally several other factors should be considered.
+
+    # Examples
+
+    ```julia
+    using MLJ
+    SRRegressor = @load SRRegressor pkg=SymbolicRegression
+    X, y = @load_boston
+    model = SRRegressor(binary_operators=[+, -, *], unary_operators=[exp], niterations=100)
+    mach = machine(model, X, y)
+    fit!(mach)
+    y_hat = predict(mach, X)
+    # View the equation used:
+    r = report(mach)
+    println("Equation used:", r.equation_strings[r.best_idx])
+    ```
+
+    With quantity-valued data and variable names:
+
+    ```julia
+    using MLJ
+    using DynamicQuantities
+    SRegressor = @load SRRegressor pkg=SymbolicRegression
+
+    X = (; x1=rand(32) .* us"km/h", x2=rand(32) .* us"km")
+    y = @. X.x2 / X.x1 + 0.5us"h"
+    model = SRRegressor(binary_operators=[+, -, *, /])
+    mach = machine(model, X, y)
+    fit!(mach)
+    y_hat = predict(mach, X)
+    # View the equation used:
+    r = report(mach)
+    println("Equation used:", r.equation_strings[r.best_idx])
+    ```
+
+    See also [`MultitargetSRRegressor`](@ref).
+    """,
+            r"^    " => "",
+        ),
+    ),
+)
+eval(
+    tag_with_docstring(
+        :MultitargetSRRegressor,
+        replace(
+            """
+    Multi-target Symbolic Regression regressor (`MultitargetSRRegressor`)
+    searches for expressions that predict each target variable from a set
+    of input variables. This simply runs independent [`SRRegressor`](@ref)
+    searches for each target column in parallel - there is no joint modeling
+    of targets. All configuration options work identically to `SRRegressor`.
+
+    All data is assumed to be `Continuous`.
+    The search is performed using an evolutionary algorithm.
+    This algorithm is described in the paper
+    https://arxiv.org/abs/2305.01582.
+
+    # Training data
+    In MLJ or MLJBase, bind an instance `model` to data with
+
+        mach = machine(model, X, y)
+
+    OR
+
+        mach = machine(model, X, y, w)
+
+    Here:
+
+    - `X` is any table of input features (eg, a `DataFrame`) whose columns are of scitype
+    `Continuous`; check column scitypes with `schema(X)`. Variable names in discovered
+    expressions will be taken from the column names of `X`, if available.
+    Quantity-valued columns (using `DynamicQuantities`) contribute dimension metadata
+    to the search.
+
+    - `y` is the target, which can be any table of target variables whose element
+      scitype is `Continuous`; check the scitype with `schema(y)`. Quantity-valued
+      targets contribute dimension metadata.
+
+    - `w` is the observation weights which can either be `nothing` (default) or an
+      `AbstractVector` whose element scitype is `Count` or `Continuous`. The same
+      weights are used for all targets.
+
+    Train the machine using `fit!(mach)`, inspect the discovered expressions with
+    `report(mach)`, and predict on new data with `predict(mach, Xnew)`.
+    Note that unlike other regressors, symbolic regression stores a list of lists of
+    trained models. The models chosen from each of these lists is defined by the function
+    `selection_method` keyword argument, which by default balances accuracy
+    and complexity. You can override this at prediction time by passing a named
+    tuple with keys `data` and `idx`.
+
+    """,
+            r"^    " => "",
+        ),
+        replace(
+            """
+    # Fitted parameters
+
+    The fields of `fitted_params(mach)` are:
+
+    - `best_idx::Vector{Int}`: The index of the best expression in each Pareto frontier,
+      as determined by the `selection_method` function. Override in `predict` by passing
+      a named tuple with keys `data` and `idx`.
+    - `equations::Vector{Vector{Node{T}}}`: The expressions discovered by the search, represented
+      in a dominating Pareto frontier (i.e., the best expressions found for
+      each complexity). The outer vector is indexed by target variable, and the inner
+      vector is ordered by increasing complexity. `T` is equal to the element type
+      of the passed data.
+    - `equation_strings::Vector{Vector{String}}`: The expressions discovered by the search,
+      represented as strings for easy inspection.
+
+    # Report
+
+    The fields of `report(mach)` are:
+
+    - `best_idx::Vector{Int}`: The index of the best expression in each Pareto frontier,
+       as determined by the `selection_method` function. Override in `predict` by passing
+       a named tuple with keys `data` and `idx`.
+    - `equations::Vector{Vector{Node{T}}}`: The expressions discovered by the search, represented
+      in a dominating Pareto frontier (i.e., the best expressions found for
+      each complexity). The outer vector is indexed by target variable, and the inner
+      vector is ordered by increasing complexity.
+    - `equation_strings::Vector{Vector{String}}`: The expressions discovered by the search,
+      represented as strings for easy inspection.
+    - `complexities::Vector{Vector{Int}}`: The complexity of each expression in each Pareto frontier.
+    - `losses::Vector{Vector{L}}`: The loss of each expression in each Pareto frontier, according
+      to the loss function specified in the model. The type `L` is the loss type, which
+      is usually the same as the element type of data passed (i.e., `T`), but can differ
+      if complex data types are passed.
+    - `scores::Vector{Vector{L}}`: A metric which considers both the complexity and loss of an expression,
+      equal to the change in the log-loss divided by the change in complexity, relative to
+      the previous expression along the Pareto frontier. A larger score aims to indicate
+      an expression is more likely to be the true expression generating the data, but
+      this is very problem-dependent and generally several other factors should be considered.
+
+    # Examples
+
+    ```julia
+    using MLJ
+    MultitargetSRRegressor = @load MultitargetSRRegressor pkg=SymbolicRegression
+    X = (a=rand(100), b=rand(100), c=rand(100))
+    Y = (y1=(@. cos(X.c) * 2.1 - 0.9), y2=(@. X.a * X.b + X.c))
+    model = MultitargetSRRegressor(binary_operators=[+, -, *], unary_operators=[exp], niterations=100)
+    mach = machine(model, X, Y)
+    fit!(mach)
+    y_hat = predict(mach, X)
+    # View the equations used:
+    r = report(mach)
+    for (output_index, (eq, i)) in enumerate(zip(r.equation_strings, r.best_idx))
+        println("Equation used for ", output_index, ": ", eq[i])
+    end
+    ```
+
+    See also [`SRRegressor`](@ref).
+    """,
+            r"^    " => "",
+        ),
+    ),
+)
+
+end

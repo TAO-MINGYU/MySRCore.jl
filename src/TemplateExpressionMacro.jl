@@ -1,0 +1,213 @@
+# Modified from SymbolicRegression.jl 2.0.0-beta.8 for MySRCore.
+module TemplateExpressionMacroModule
+
+using ..TemplateExpressionModule: _template_call
+
+const _TEMPLATE_CALL = GlobalRef(parentmodule(@__MODULE__).TemplateExpressionModule, :_template_call)
+
+# Julia's `hash` is intentionally salted per process.  Template combiner
+# functions are part of the serialized `TemplateStructure` type, so a name
+# derived from `hash` can differ between the head process and a worker even
+# when both evaluate identical source.  Use a small deterministic FNV-1a
+# digest instead; this keeps generated names stable without adding a runtime
+# dependency or changing the combiner's behavior.
+function _template_function_name(value)
+    digest = UInt64(0xcbf29ce484222325)
+    for byte in codeunits(repr(value))
+        digest = (digest ⊻ UInt64(byte)) * UInt64(0x100000001b3)
+    end
+    return Symbol(:__sr_template_, string(digest, base=16, pad=16))
+end
+
+"""Rewrite combiner calls so custom functions can participate in AST building.
+
+Calls to inner expressions (for example `f(x1)`) must remain direct calls;
+other calls are routed through `_template_call`, which keeps ordinary runtime
+evaluation unchanged and records a temporary operator when the arguments are
+`ComposableExpression`s during `get_tree`.
+"""
+function _rewrite_template_calls(expr, protected::Set{Symbol})
+    expr isa Expr || return expr
+    if expr.head == :call
+        callee = expr.args[1]
+        rewritten_args = map(arg -> _rewrite_template_calls(arg, protected), expr.args[2:end])
+        if callee isa Symbol && callee in protected
+            return Expr(:call, callee, rewritten_args...)
+        end
+        rewritten_callee = _rewrite_template_calls(callee, protected)
+        return Expr(:call, _TEMPLATE_CALL, rewritten_callee, rewritten_args...)
+    elseif expr.head == :function || expr.head == :->
+        # Nested function definitions are not part of a template combiner's
+        # supported DSL; preserve them rather than rewriting their bodies.
+        return expr
+    end
+    return Expr(expr.head, map(arg -> _rewrite_template_calls(arg, protected), expr.args)...)
+end
+
+"""
+    @template_spec(
+        expressions=(f, g, ...),
+        [parameters=(p1=size1, p2=size2, ...)],
+        [num_features=(f=n1, g=n2, ...)],
+        [prototype=nothing]
+    ) do x1, x2, ...
+        # template function body
+    end
+
+Creates a TemplateExpressionSpec with a custom template structure for symbolic regression.
+
+This macro allows defining structured symbolic expressions with constrained composition
+of sub-expressions and parameterized components.
+
+# Arguments
+- `expressions`: A tuple of function names that will be composed in the template.
+- `parameters`: Optional. A named tuple of parameter name-size pairs. These parameters
+    can be indexed and accessed in the template function.
+- `num_features`: Optional. A named tuple specifying how many features each expression function can access.
+    Normally this will be inferred automatically from the template function.
+- `prototype`: Optional example dataset element used as dummy data when inferring `num_features`.
+    This is useful when the template function only accepts a custom element type. Defaults to `1.0`.
+
+# Example
+```julia
+expr_spec = @template_spec(
+    parameters=(p1=10, p2=10, p3=1),
+    expressions=(f, g),
+) do x1, x2, class
+    return p1[class] * g(x1^2) + f(x1, x2, p2[class]) - p3[1]
+end
+```
+"""
+macro template_spec(f, args...)
+    return esc(template_spec(f, args...))
+end
+
+function template_spec(func, args...)
+    # Extract the parameters and expressions from the arguments
+    parameters = nothing
+    expressions = nothing
+    num_features = nothing
+    prototype = nothing
+
+    for arg in args
+        if Meta.isexpr(arg, :(=))
+            name, value = arg.args
+            if name == :parameters
+                !isnothing(parameters) && error("cannot set `parameters` keyword twice")
+                parameters = value
+            elseif name == :expressions
+                !isnothing(expressions) && error("cannot set `expressions` keyword twice")
+                expressions = value
+            elseif name == :num_features
+                !isnothing(num_features) && error("cannot set `num_features` keyword twice")
+                num_features = value
+            elseif name == :prototype
+                !isnothing(prototype) && error("cannot set `prototype` keyword twice")
+                prototype = value
+            else
+                error("unrecognized keyword $(name)")
+            end
+        else
+            error("no positional args accepted after the first")
+        end
+    end
+
+    # Only expressions are required now
+    if isnothing(expressions)
+        throw(ArgumentError("expressions must be specified"))
+    end
+
+    # Validate expressions format
+    if !Meta.isexpr(expressions, :tuple)
+        throw(ArgumentError("expressions must be a tuple of the form `(f, g, ...)`"))
+    end
+
+    # Validate parameters format if provided
+    if !isnothing(parameters)
+        if !Meta.isexpr(parameters, :tuple)
+            throw(
+                ArgumentError(
+                    "parameters must be a tuple of parameter name-size pairs like `(p1=10, p2=10, p3=1)`",
+                ),
+            )
+        end
+
+        # Check each parameter is a name=value pair
+        for param in parameters.args
+            if !Meta.isexpr(param, :(=))
+                throw(
+                    ArgumentError(
+                        "parameters must be a tuple of parameter name-size pairs like `(p1=10, p2=10, p3=1)`",
+                    ),
+                )
+            end
+        end
+    end
+
+    if !Meta.isexpr(func, :->)
+        throw(ArgumentError("Expected a do block"))
+    end
+
+    # Convert expressions tuple to a tuple of symbols
+    function_keys = Tuple(QuoteNode(ex) for ex in expressions.args)
+    expr_names = expressions.args
+
+    func_args = func.args[1]
+    if !Meta.isexpr(func_args, :tuple)
+        throw(ArgumentError("Expected a tuple of arguments for the function arguments"))
+    end
+    func_body = func.args[2]
+    func_args = func_args.args
+
+    # Keep calls to inner template expressions direct.  All other calls are
+    # routed through the AST-aware helper; this is what lets user-defined
+    # functions such as `add_vectors` work both on runtime values and on
+    # ComposableExpression placeholders used by `get_tree`.
+    protected_calls = Set{Symbol}(Symbol.(expr_names))
+    union!(protected_calls, (:D, :getindex, :setindex!))
+    func_body = _rewrite_template_calls(func_body, protected_calls)
+
+    # For loading from checkpoint, or sharing across workers
+    # Create the TemplateStructure with or without parameters
+    if isnothing(parameters)
+        function_name = _template_function_name((function_keys, expr_names, func_args, func_body))
+
+        quote
+            TemplateExpressionSpec(
+                TemplateStructure{($(function_keys...),)}(
+                    function $(function_name)((; $(expr_names...)), ($(func_args...),))
+                        return $(func_body)
+                    end;
+                    num_features=($(num_features)),
+                    prototype=($(prototype)),
+                ),
+            )
+        end
+    else
+        # Convert parameters tuple to a tuple of symbols
+        param_keys = Tuple(QuoteNode(p.args[1]) for p in parameters.args)
+        param_names = [p.args[1] for p in parameters.args]
+
+        # For loading from checkpoint, or sharing across workers
+        function_name = _template_function_name(
+            (function_keys, param_keys, expr_names, param_names, func_args, func_body)
+        )
+
+        quote
+            TemplateExpressionSpec(
+                TemplateStructure{($(function_keys...),),($(param_keys...),)}(
+                    function $(function_name)(
+                        (; $(expr_names...)), (; $(param_names...)), ($(func_args...),)
+                    )
+                        return $(func_body)
+                    end;
+                    num_features=($(num_features)),
+                    num_parameters=($(parameters)),
+                    prototype=($(prototype)),
+                ),
+            )
+        end
+    end
+end
+
+end
